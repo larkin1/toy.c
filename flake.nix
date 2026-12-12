@@ -6,43 +6,30 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      name = "toy";
     in
     {
       packages.${system}.default = pkgs.stdenv.mkDerivation {
-        pname = "testc";
+        pname = name;
         version = "0.1.0";
         src = ./.;
         nativeBuildInputs = [ pkgs.pkg-config ];
         buildInputs = with pkgs; [
-          curl
-          cjson
+          openssl
+          websocat
         ];
         buildPhase = ''
-          $CC -Wall -Wextra -O2 main.c -o testc \
-            $(pkg-config --cflags --libs libcurl libcjson)
+          $CC -Wall -Wextra -g main.c -o ${name} \
+            $(pkg-config --cflags --libs openssl)
         '';
         installPhase = ''
           mkdir -p $out/bin
-          cp testc $out/bin/
+          cp ${name} $out/bin/
         '';
-        meta.mainProgram = "testc";
+        meta.mainProgram = name;
       };
       devShells.${system}.default = pkgs.mkShell {
         inputsFrom = [ self.packages.${system}.default ];
       };
-      # devShells.${system}.default = pkgs.mkShell.override { stdenv = pkgs.clangStdenv; } {
-      #   nativeBuildInputs = with pkgs; [
-      #     pkg-config
-      #     clang-tools
-      #     gnumake
-      #     gdb
-      #     bear
-      #   ];
-      #
-      #   buildInputs = with pkgs; [
-      #     curl
-      #     cjson
-      #   ];
-      # };
     };
 }
