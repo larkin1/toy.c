@@ -22,14 +22,16 @@ int main(void) {
   hints.ai_flags = AI_ADDRCONFIG;  // only accept families we can use
   hints.ai_protocol = 0;           // default for the socktype
 
-  // not entirely sure what this actually gives us...
+  // getaddrinfo performs a dns lookup, and returns a list of possible
+  // connections we could make
   int r = getaddrinfo(url, port, &hints, &result);
   if (r != 0) {
     fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(r));
     exit(1);
   };
 
-  // checking if we can connect to... whatever is given to us by getaddrinfo.
+  // here, we attempt to connect to all of the connections that getaddrinfo
+  // returned, and use the first one that works.
   int sfd;
   for (rp = result; rp != NULL; rp = rp->ai_next) {
     sfd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
@@ -47,7 +49,7 @@ int main(void) {
     exit(1);
   }
 
-  // weird way to write a request...
+  // this is the request (kinda weird format, from what i've seen elsewhere)
   char *request =
       "GET / HTTP/1.1\r\nHost:example.com\r\nConnection: close\r\n\r\n";
 
@@ -63,6 +65,8 @@ int main(void) {
     written += n;
   }
 
+  // read the result, until we're sent nothing, and the connection is closed by
+  // the server
   char buf[5000];
   ssize_t nread;
   while ((nread = read(sfd, buf, sizeof(buf))) > 0)
@@ -74,7 +78,9 @@ int main(void) {
 
   printf("\n");
 
-  close(sfd);
+  close(sfd); // the OS does this anyway, but it's not detremental, and will be
+              // important if we need to do multiple connections in the same
+              // process run
 
   exit(0);
 }
