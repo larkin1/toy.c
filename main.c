@@ -1,4 +1,5 @@
 #include <netdb.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,31 +8,23 @@
 #include <sys/types.h>
 #include <unistd.h>
 
-int main(void) {
-  char *url = "example.com";
-  char *port = "80";
-
+int tcp_connect(const char *host, const char *port) {
   struct addrinfo hints;
   struct addrinfo *result, *rp;
 
-  memset(&hints, 0, sizeof(hints)); // fills hints with 0
+  memset(&hints, 0, sizeof(hints));
 
-  // defines params for addrinfo
-  hints.ai_family = AF_UNSPEC;     // IPv4 or IPv6
-  hints.ai_socktype = SOCK_STREAM; // TCP
-  hints.ai_flags = AI_ADDRCONFIG;  // only accept families we can use
-  hints.ai_protocol = 0;           // default for the socktype
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_flags = AI_ADDRCONFIG;
+  hints.ai_protocol = 0;
 
-  // getaddrinfo performs a dns lookup, and returns a list of possible
-  // connections we could make
-  int r = getaddrinfo(url, port, &hints, &result);
+  int r = getaddrinfo(host, port, &hints, &result);
   if (r != 0) {
     fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(r));
-    exit(1);
+    return -1;
   };
 
-  // here, we attempt to connect to all of the connections that getaddrinfo
-  // returned, and use the first one that works.
   int sfd;
   for (rp = result; rp != NULL; rp = rp->ai_next) {
     sfd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
@@ -42,45 +35,71 @@ int main(void) {
     close(sfd);
   };
 
-  freeaddrinfo(result); // free the result of getaddrinfo
+  freeaddrinfo(result);
 
   if (rp == NULL) {
     fprintf(stderr, "Could not connect\n");
+    return -1;
+  }
+
+  return sfd;
+}
+
+int main(void) {
+  char *url = "example.com";
+  char *port = "443";
+
+  int sfd = tcp_connect(url, port);
+
+  if (sfd == -1) {
+    fprintf(stderr, "TCP connection failed.");
     exit(1);
   }
 
-  // this is the request (kinda weird format, from what i've seen elsewhere)
+  SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+  SSL_CTX_set_default_verify_paths(ctx);
+
+  SSL *ssl = SSL_new(ctx);
+  SSL_set_fd(ssl, sfd);
+  SSL_set_tlsext_host_name(ssl, url);
+  SSL_set1_host(ssl, url);
+
+  int ssl_result = SSL_connect(ssl);
+  if (ssl_result != 1) {
+    ERR_print_errors_fp(stderr);
+    exit(1);
+  }
+
   char *request =
       "GET / HTTP/1.1\r\nHost:example.com\r\nConnection: close\r\n\r\n";
 
-  // write to the socket
   size_t size_to_write = strlen(request);
   size_t written = 0;
   while (size_to_write > written) {
-    ssize_t n = write(sfd, request + written, size_to_write - written);
-    if (n == -1) {
-      perror("write");
+    int n = SSL_write(ssl, request + written, size_to_write - written);
+    if (n <= 0) {
+      ERR_print_errors_fp(stderr);
       exit(1);
     }
     written += n;
   }
 
-  // read the result, until we're sent nothing, and the connection is closed by
-  // the server
   char buf[5000];
-  ssize_t nread;
-  while ((nread = read(sfd, buf, sizeof(buf))) > 0)
+  int nread;
+  while ((nread = SSL_read(ssl, buf, sizeof(buf))) > 0)
     fwrite(buf, 1, nread, stdout);
-  if (nread == -1) {
-    perror("read");
+  if (SSL_get_error(ssl, nread) != SSL_ERROR_ZERO_RETURN) {
+    ERR_print_errors_fp(stderr);
     exit(1);
   }
 
   printf("\n");
 
-  close(sfd); // the OS does this anyway, but it's not detremental, and will be
-              // important if we need to do multiple connections in the same
-              // process run
+  SSL_shutdown(ssl);
+  SSL_free(ssl);
+  close(sfd);
+  SSL_CTX_free(ctx);
 
   exit(0);
 }
