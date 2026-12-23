@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <netdb.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -134,6 +135,12 @@ int conn_open(conn *c, SSL_CTX *ctx, const char *host, const char *port) {
 
     int ssl_result = SSL_connect(ssl);
     if (ssl_result != 1) {
+
+      int e = SSL_get_error(ssl, ssl_result);
+      fprintf(stderr, "SSL_connect: ssl error %d, verify: %s, errno: %s\n", e,
+              X509_verify_cert_error_string(SSL_get_verify_result(ssl)),
+              strerror(errno));
+
       ERR_print_errors_fp(stderr);
       SSL_free(ssl);
       close(sfd);
@@ -163,6 +170,36 @@ int conn_close(conn *c) {
   return 0;
 }
 
+int read_headers(conn *c, char *buf, int cap, int *body) {
+  int used = 0;
+
+  while (1) {
+    if (used >= cap) {
+      fprintf(stderr, "Headers too long\n");
+      return -1;
+    }
+    int use = conn_read(c, buf + used, cap - used);
+    if (use == 0) {
+      fprintf(stderr, "Connection closed by the server\n");
+      return -1;
+    }
+    if (use == -1) {
+      fprintf(stderr, "Error while recieving data\n");
+      return -1;
+    }
+
+    used += use;
+
+    fprintf(stderr, "leftover: %d bytes\n", used);
+
+    char *end = memmem(buf, used, "\r\n\r\n", 4);
+    if (end != NULL) {
+      *body = ((end - buf) + 4);
+      return used;
+    }
+  }
+}
+
 int main(void) {
   char *url = "127.0.0.1";
   char *port = "9000";
@@ -182,7 +219,8 @@ int main(void) {
 
   conn_write_all(&c, request, size_to_write);
 
-  int n = conn_read(&c, buf, sizeof(buf));
+  int body;
+  int n = read_headers(&c, buf, sizeof(buf), &body);
 
   if (n == -1) {
     conn_close(&c);
