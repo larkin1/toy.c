@@ -1,12 +1,63 @@
 #include <netdb.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
+
+/// if ssl == NULL, use tcp
+typedef struct {
+  int fd;
+  SSL *ssl;
+} conn;
+
+int conn_read(conn *c, void *buf, int len) {
+  if (c->ssl == NULL) {
+    ssize_t n = read(c->fd, buf, len);
+    if (n == -1)
+      perror("read");
+    return n;
+  }
+
+  int n = SSL_read(c->ssl, buf, len);
+  if (n > 0)
+    return n;
+  if (SSL_get_error(c->ssl, n) == SSL_ERROR_ZERO_RETURN)
+    return 0;
+  ERR_print_errors_fp(stderr);
+  return -1;
+};
+
+int conn_write_all(conn *c, const void *buf, ssize_t len) {
+  ssize_t written = 0;
+  const char *p = buf;
+
+  if (c->ssl == NULL) {
+    while (len > written) {
+      ssize_t n = write(c->fd, p + written, len - written);
+      if (n == -1) {
+        perror("write");
+        return -1;
+      }
+      written += n;
+    }
+  } else {
+    while (len > written) {
+      ssize_t n = SSL_write(c->ssl, p + written, len - written);
+      if (n <= 0) {
+        ERR_print_errors_fp(stderr);
+        return -1;
+      }
+      written += n;
+    }
+  }
+
+  return 0;
+};
 
 int tcp_connect(const char *host, const char *port) {
   struct addrinfo hints;
@@ -45,61 +96,103 @@ int tcp_connect(const char *host, const char *port) {
   return sfd;
 }
 
-int main(void) {
-  char *url = "example.com";
-  char *port = "443";
+SSL_CTX *make_ctx() {
+  SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+  if (ctx != NULL) {
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    if (SSL_CTX_set_default_verify_paths(ctx) == 0) {
+      SSL_CTX_free(ctx);
+      return NULL;
+    }
+    return ctx;
+  }
+  return NULL;
+}
 
-  int sfd = tcp_connect(url, port);
+int conn_open(conn *c, SSL_CTX *ctx, const char *host, const char *port) {
+  int sfd = tcp_connect(host, port);
 
   if (sfd == -1) {
     fprintf(stderr, "TCP connection failed.");
-    exit(1);
+    return -1;
   }
 
-  SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
-  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-  SSL_CTX_set_default_verify_paths(ctx);
+  if (ctx != NULL) {
+    SSL *ssl = SSL_new(ctx);
+    if (ssl == NULL) {
+      SSL_free(ssl);
+      close(sfd);
+      return -1;
+    }
+    SSL_set_fd(ssl, sfd);
+    SSL_set_tlsext_host_name(ssl, host);
+    if (SSL_set1_host(ssl, host) != 1) {
+      SSL_free(ssl);
+      close(sfd);
+      return -1;
+    }
 
-  SSL *ssl = SSL_new(ctx);
-  SSL_set_fd(ssl, sfd);
-  SSL_set_tlsext_host_name(ssl, url);
-  SSL_set1_host(ssl, url);
+    int ssl_result = SSL_connect(ssl);
+    if (ssl_result != 1) {
+      ERR_print_errors_fp(stderr);
+      SSL_free(ssl);
+      close(sfd);
+      return -1;
+    }
 
-  int ssl_result = SSL_connect(ssl);
-  if (ssl_result != 1) {
-    ERR_print_errors_fp(stderr);
+    c->fd = sfd;
+    c->ssl = ssl;
+
+    return 0;
+  }
+
+  c->fd = sfd;
+  c->ssl = NULL;
+
+  return 0;
+}
+
+int conn_close(conn *c) {
+  if (c->ssl != NULL) {
+    SSL_shutdown(c->ssl);
+    SSL_free(c->ssl);
+    c->ssl = NULL;
+  }
+  close(c->fd);
+  c->fd = -1;
+  return 0;
+}
+
+int main(void) {
+  char *url = "127.0.0.1";
+  char *port = "9000";
+
+  conn c;
+  if (conn_open(&c, NULL, url, port) == -1) {
     exit(1);
   }
 
   char *request =
-      "GET / HTTP/1.1\r\nHost:example.com\r\nConnection: close\r\n\r\n";
+      "GET / HTTP/1.1\r\nHost:127.0.0.1:9000\r\nUpgrade: "
+      "websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
+      "dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
 
+  char buf[4096];
   size_t size_to_write = strlen(request);
-  size_t written = 0;
-  while (size_to_write > written) {
-    int n = SSL_write(ssl, request + written, size_to_write - written);
-    if (n <= 0) {
-      ERR_print_errors_fp(stderr);
-      exit(1);
-    }
-    written += n;
-  }
 
-  char buf[5000];
-  int nread;
-  while ((nread = SSL_read(ssl, buf, sizeof(buf))) > 0)
-    fwrite(buf, 1, nread, stdout);
-  if (SSL_get_error(ssl, nread) != SSL_ERROR_ZERO_RETURN) {
-    ERR_print_errors_fp(stderr);
+  conn_write_all(&c, request, size_to_write);
+
+  int n = conn_read(&c, buf, sizeof(buf));
+
+  if (n == -1) {
+    conn_close(&c);
     exit(1);
   }
 
+  fwrite(buf, 1, n, stdout);
+
   printf("\n");
 
-  SSL_shutdown(ssl);
-  SSL_free(ssl);
-  close(sfd);
-  SSL_CTX_free(ctx);
-
+  conn_close(&c);
   exit(0);
 }
