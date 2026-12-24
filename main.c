@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -32,6 +33,23 @@ int conn_read(conn *c, void *buf, int len) {
   ERR_print_errors_fp(stderr);
   return -1;
 };
+
+int conn_read_all(conn *c, void *buf, int len) {
+  int used = 0;
+  char *p = buf;
+
+  while (used < len) {
+    int n = conn_read(c, p + used, len - used);
+    if (n == -1) {
+      return -1;
+    }
+    if (n == 0) {
+      return -1;
+    }
+    used += n;
+  }
+  return used;
+}
 
 int conn_write_all(conn *c, const void *buf, ssize_t len) {
   ssize_t written = 0;
@@ -203,19 +221,23 @@ int ws_send_text(conn *c, const char *msg, int len) {
     return -1;
   }
 
+  unsigned char rand[4];
+  if (getrandom(rand, 4, 0) != 4) {
+    perror("getrandom");
+    return -1;
+  }
+
   unsigned char frame[125 + 6] = {
-      0x81, 0x80 | len, 0x37, 0xfa, 0x21, 0x3d,
+      0x81,
+      0x80 | len,
   };
 
-  const unsigned char cypher[4] = {
-      0x37,
-      0xfa,
-      0x21,
-      0x3d,
-  };
+  for (int i = 0; i < 4; i++) {
+    frame[i + 2] = rand[i];
+  }
 
   for (int i = 6; i < len + 6; i++) {
-    char x = msg[i - 6] ^ cypher[(i - 6) % 4];
+    char x = msg[i - 6] ^ rand[(i - 6) % 4];
     frame[i] = x;
   }
 
@@ -225,6 +247,33 @@ int ws_send_text(conn *c, const char *msg, int len) {
   }
 
   return 0;
+}
+
+int ws_read_text(conn *c, char *buf, int cap) {
+  unsigned char head[2];
+
+  if (conn_read_all(c, head, 2) == -1) {
+    return -1;
+  }
+
+  // keeps the last 7 bits, discards the first. (0x7f == 0b01111111).
+  int len = head[1] & 0x7f;
+
+  if (len > 125) {
+    fprintf(stderr, "incoming data is too large");
+    return -1;
+  }
+
+  if (len > cap) {
+    fprintf(stderr, "incoming data is larger than cap");
+    return -1;
+  }
+
+  if (conn_read_all(c, buf, len) == -1) {
+    return -1;
+  }
+
+  return len;
 }
 
 int main(void) {
@@ -254,13 +303,28 @@ int main(void) {
     exit(1);
   }
 
-  const char *d = "test AHH IT FUCKING WORKS YEAA WOO";
+  const char *d = "test";
 
-  ws_send_text(&c, d, strlen(d));
+  if (ws_send_text(&c, d, strlen(d)) == -1) {
+    conn_close(&c);
+    exit(1);
+  }
 
   fprintf(stderr, "leftover: %d bytes\n", n - body);
 
   fwrite(buf, 1, n, stdout);
+
+  while (1) {
+    char msg[126];
+    int m = ws_read_text(&c, msg, sizeof(msg));
+    if (m == -1) {
+      conn_close(&c);
+      exit(1);
+    }
+    fwrite(msg, 1, m, stdout);
+    if (m >= 4 && memcmp(msg, "exit", 4) == 0)
+      break;
+  }
 
   printf("\n");
 
