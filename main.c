@@ -190,14 +190,41 @@ int read_headers(conn *c, char *buf, int cap, int *body) {
 
     used += use;
 
-    fprintf(stderr, "leftover: %d bytes\n", used);
-
     char *end = memmem(buf, used, "\r\n\r\n", 4);
     if (end != NULL) {
       *body = ((end - buf) + 4);
       return used;
     }
   }
+}
+
+int ws_send_text(conn *c, const char *msg, int len) {
+  if (len > 125 || len < 0) {
+    return -1;
+  }
+
+  unsigned char frame[125 + 6] = {
+      0x81, 0x80 | len, 0x37, 0xfa, 0x21, 0x3d,
+  };
+
+  const unsigned char cypher[4] = {
+      0x37,
+      0xfa,
+      0x21,
+      0x3d,
+  };
+
+  for (int i = 6; i < len + 6; i++) {
+    char x = msg[i - 6] ^ cypher[(i - 6) % 4];
+    frame[i] = x;
+  }
+
+  if (conn_write_all(c, frame, len + 6) == -1) {
+    fprintf(stderr, "failed to write data to the socket\n");
+    return -1;
+  }
+
+  return 0;
 }
 
 int main(void) {
@@ -213,19 +240,25 @@ int main(void) {
       "GET / HTTP/1.1\r\nHost:127.0.0.1:9000\r\nUpgrade: "
       "websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
       "dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  size_t size_to_write = strlen(request);
+  if (conn_write_all(&c, request, size_to_write) == -1) {
+    conn_close(&c);
+    exit(1);
+  }
 
   char buf[4096];
-  size_t size_to_write = strlen(request);
-
-  conn_write_all(&c, request, size_to_write);
-
   int body;
   int n = read_headers(&c, buf, sizeof(buf), &body);
-
   if (n == -1) {
     conn_close(&c);
     exit(1);
   }
+
+  const char *d = "test AHH IT FUCKING WORKS YEAA WOO";
+
+  ws_send_text(&c, d, strlen(d));
+
+  fprintf(stderr, "leftover: %d bytes\n", n - body);
 
   fwrite(buf, 1, n, stdout);
 
