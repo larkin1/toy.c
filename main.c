@@ -11,6 +11,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#define HOST "127.0.0.1"
+#define PORT "9000"
+
 /// if ssl == NULL, use tcp
 typedef struct {
   int fd;
@@ -276,19 +279,25 @@ int ws_read_text(conn *c, char *buf, int cap) {
   return len;
 }
 
+int ws_read(conn *c, char *buf, int cap) { return 0; }
+
 int main(void) {
-  char *url = "127.0.0.1";
-  char *port = "9000";
+  char *url = HOST;
+  char *port = PORT;
 
   conn c;
   if (conn_open(&c, NULL, url, port) == -1) {
     exit(1);
   }
 
-  char *request =
-      "GET / HTTP/1.1\r\nHost:127.0.0.1:9000\r\nUpgrade: "
-      "websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "
-      "dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  char *request = "GET / HTTP/1.1\r\n"
+                  "Host:" HOST ":" PORT "\r\n"
+                  "Upgrade: websocket\r\n"
+                  "Connection: Upgrade\r\n"
+                  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                  "Sec-WebSocket-Version: 13\r\n"
+                  "\r\n";
+
   size_t size_to_write = strlen(request);
   if (conn_write_all(&c, request, size_to_write) == -1) {
     conn_close(&c);
